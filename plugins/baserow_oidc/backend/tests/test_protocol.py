@@ -10,10 +10,13 @@ import pytest
 import requests
 from cryptography.hazmat.primitives.asymmetric import rsa
 from django.core.exceptions import ImproperlyConfigured, ValidationError
-from django.test import override_settings
+from django.http import HttpResponse
+from django.test import RequestFactory, override_settings
 
 from baserow_oidc.client import Authorization, Endpoints, LoginRejected, OidcClient
 from baserow_oidc.configuration import Configuration
+from baserow_oidc.flow import LANDING_PAGE, LoginContext, LoginFlow, return_path
+from baserow_oidc.tickets import BrowserTicket
 
 ISSUER = "https://id.example.org/realm"
 CALLBACK = "https://tables.example.org/api/oidc/callback/"
@@ -187,3 +190,50 @@ def test_exchange_and_userinfo_subject(
             sub="opaque-id", email="other@example.org", email_verified=True
         )
         assert with_userinfo.exchange("code", auth).email == "other@example.org"
+
+
+@override_settings(
+    CACHES={"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}},
+    PUBLIC_BACKEND_URL="https://tables.example.org",
+)
+def test_login_is_browser_bound_and_single_use(config: Configuration) -> None:
+    factory = RequestFactory()
+    request = factory.get(
+        "/", {"original": "/workspace/2", "workspace_invitation_token": "invite"}
+    )
+    flow = LoginFlow(LoginContext.start(request, config))
+    assert flow.context.invitation == "invite"
+    assert flow.context.original == "/workspace/2"
+    ticket = BrowserTicket()
+    response = HttpResponse()
+    ticket.issue(request, response, flow)
+    name, cookie = next(iter(response.cookies.items()))
+    assert name.startswith("__Host-")
+    assert cookie["secure"] and cookie["httponly"] and cookie["samesite"] == "Lax"
+    callback = factory.get("/", {"state": ticket.handle})
+    with pytest.raises(LoginRejected):
+        BrowserTicket.read(callback, "state")
+    callback.COOKIES[name] = BrowserTicket().secret
+    with pytest.raises(LoginRejected):
+        BrowserTicket.read(callback, "state").consume(LoginFlow)
+    callback.COOKIES[name] = cookie.value
+    assert BrowserTicket.read(callback, "state").consume(LoginFlow) == flow
+    with pytest.raises(LoginRejected):
+        BrowserTicket.read(callback, "state").consume(LoginFlow)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "//outside.example.org",
+        "https://other.example.org",
+        "/\\other.example.org",
+        "/\n/foo",
+        "/?token=test",
+        "/?user_session=x",
+        "/?%74oken=bad",
+    ],
+)
+def test_unsafe_return_path(path: str) -> None:
+    assert return_path(path) == LANDING_PAGE
+    assert return_path("/workspace/42?q=value") == "/workspace/42?q=value"
