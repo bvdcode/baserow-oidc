@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "baserow-oidc"
+version = "0.1.1"
+description = "OpenID Connect sign-in for self-hosted Baserow"
+requires-python = ">=3.14,<3.15"
+dependencies = [
+    "PyJWT[crypto]>=2.15,<3",
+    "requests>=2.34,<3",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ANN"]
+
+[tool.mypy]
+python_version = "3.14"
+plugins = ["mypy_django_plugin.main"]
+check_untyped_defs = true
+disallow_untyped_defs = true
+warn_unused_ignores = true
+
+[tool.django-stubs]
+django_settings_module = "baserow.config.settings.base"
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "baserow.config.settings.base"
+testpaths = ["tests"]
+
+[[tool.mypy.overrides]]
+module = ["oauth2_provider.*", "health_check.*"]
+follow_untyped_imports = true
