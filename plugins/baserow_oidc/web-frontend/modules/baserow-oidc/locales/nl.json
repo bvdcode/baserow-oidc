@@ -1,0 +1,6 @@
+{
+  "baserowOidc": {
+    "login": "Inloggen met {provider}",
+    "error": "Inloggen met OpenID Connect is mislukt."
+  }
+}

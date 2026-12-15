@@ -1,0 +1,6 @@
+{
+  "baserowOidc": {
+    "login": "Zaloguj się przez {provider}",
+    "error": "Logowanie przez OpenID Connect nie powiodło się."
+  }
+}
