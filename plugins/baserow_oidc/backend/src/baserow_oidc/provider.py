@@ -6,6 +6,7 @@ from baserow.core.auth_provider.exceptions import (
     AuthProviderDisabled,
     DifferentAuthProvider,
 )
+from baserow.core.auth_provider.models import PasswordAuthProviderModel
 from baserow.core.auth_provider.types import AuthProviderModelSubClass, UserInfo
 from baserow.core.psycopg import is_unique_violation_error
 from baserow.core.user.exceptions import UserAlreadyExist
@@ -14,6 +15,7 @@ from django.conf import settings
 from django.contrib.auth.models import AbstractUser, User
 from django.core.signals import request_started
 from django.db import IntegrityError, transaction
+from django.urls import URLPattern, path, reverse
 
 from .configuration import Configuration
 from .models import OidcIdentity, OidcProvider
@@ -24,6 +26,11 @@ class OidcUserInfo(UserInfo):
     """Verified profile and immutable subject returned by the configured issuer."""
 
     subject: str
+
+
+def public_url(route: str) -> str:
+    """Build the absolute API URL from deployment settings."""
+    return settings.PUBLIC_BACKEND_URL.rstrip("/") + reverse("api:" + route)
 
 
 class OidcProviderType(AuthProviderType):
@@ -67,6 +74,37 @@ class OidcProviderType(AuthProviderType):
             ):
                 raise AuthProviderDisabled()
             auth_provider.disabled_by_configuration = False
+
+    def get_api_urls(self) -> list[URLPattern]:
+        from .views import callback, login
+
+        return [
+            path("oidc/login/", login, name="oidc_login"),
+            path("oidc/callback/", callback, name="oidc_callback"),
+        ]
+
+    def is_enabled(self, config: Configuration) -> bool:
+        """Offer OIDC only after initial account setup and for an active issuer."""
+        return (
+            User.objects.exists()
+            and not OidcProvider.objects.filter(
+                issuer=config.issuer, enabled=False
+            ).exists()
+        )
+
+    def get_login_options(self, **kwargs: object) -> dict[str, object] | None:
+        config = self.config
+        if not config or not self.is_enabled(config):
+            return None
+        url = public_url("oidc_login")
+        return {
+            "type": self.type,
+            "use_login_action": PasswordAuthProviderModel.objects.filter(
+                enabled=False
+            ).exists(),
+            "items": [{"type": self.type, "name": config.name, "redirect_url": url}],
+            "default_redirect_url": url,
+        }
 
     @transaction.atomic
     def sign_in(self, config: Configuration, profile: OidcUserInfo) -> User:
