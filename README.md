@@ -28,8 +28,6 @@ Download `baserow-oidc-X.Y.Z.tar.gz` from [GitHub Releases](https://github.com/b
 
 The stock Baserow 3.0.1 production image serves a prebuilt frontend. Installing the backend alone leaves the login button unavailable. Use the [source installation](#source-installation) below to build the UI with the module before enabling the provider.
 
-To package a local checkout, run `bash scripts/package.sh` at the repository root with Git and jq installed. The script reads the committed plugin version and writes the archive from `HEAD` to `dist/`.
-
 ## Sign-in behavior
 
 - The browser starts at `/api/oidc/login/`. Each attempt has its own HttpOnly cookie and one-use entry in the shared Django cache. Up to six pending attempts can coexist for ten minutes. The callback checks the browser binding, state, issuer, signature, audience, token lifetime and nonce. Native Baserow session cookies are set on the response. The redirect URL contains no session tokens.
@@ -54,6 +52,12 @@ npm run build
 ```
 
 The build copies the module into `web-frontend/modules/baserow-oidc` in the dedicated checkout and sets `ADDITIONAL_MODULES`. Deploy its `web-frontend/.output` together with the backend plugin. Start the web server from the Baserow web directory with `node --import ./env-remap.mjs .output/server/index.mjs`.
+
+## Releases
+
+After checks pass on a push to `main`, GitVersion calculates `X.Y.Z`. The release workflow updates the plugin, Python and frontend versions together, tags the release commit as `vX.Y.Z` and attaches `baserow-oidc-X.Y.Z.tar.gz` to GitHub Releases. The full message of the triggering commit provides the release notes and the dated entry in [CHANGELOG.md](https://github.com/bvdcode/baserow-oidc/blob/main/CHANGELOG.md).
+
+To package a local checkout, run `bash scripts/package.sh` at the repository root with Git and jq installed. The script reads the committed plugin version and writes the archive from `HEAD` to `dist/`.
 
 ## Development
 

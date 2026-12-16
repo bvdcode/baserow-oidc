@@ -1,0 +1,184 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check plugin and archive
+    if: >-
+      github.event_name == 'pull_request' ||
+      github.event.head_commit.author.name != 'github-actions[bot]' ||
+      !startsWith(github.event.head_commit.message, 'chore(release): ')
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: baserow
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.14"
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+
+      - name: Get Baserow 3.0.1
+        run: |
+          BASEROW_SOURCE="$RUNNER_TEMP/baserow"
+          echo "BASEROW_SOURCE=$BASEROW_SOURCE" >> "$GITHUB_ENV"
+          git clone --depth 1 --branch 3.0.1 https://gitlab.com/baserow/baserow.git "$BASEROW_SOURCE"
+          test "$(git -C "$BASEROW_SOURCE" rev-parse HEAD)" = a22edb65805f2121d07c016f5097959b592bb41e
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install uv==0.13.15
+          uv sync --directory "$BASEROW_SOURCE/backend" --frozen --all-packages
+          echo "$BASEROW_SOURCE/backend/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Check release scripts and plugin archive
+        run: |
+          ruff check scripts tests --target-version py314 --select E,F,I,B,UP,ANN
+          ruff format --check scripts tests --target-version py314
+          mypy --strict --explicit-package-bases scripts tests
+          python -m unittest discover -s tests
+
+      - name: Check backend
+        working-directory: plugins/baserow_oidc/backend
+        env:
+          BASEROW_PLUGIN_DIR: ${{ github.workspace }}/plugins
+          BASEROW_OSS_ONLY: "1"
+          BASEROW_PUBLIC_URL: http://127.0.0.1:8000
+          BASEROW_EXTRA_ALLOWED_HOSTS: testserver,localhost,127.0.0.1
+          DJANGO_SETTINGS_MODULE: baserow.config.settings.base
+          DATABASE_HOST: 127.0.0.1
+          DATABASE_USER: postgres
+          REDIS_URL: redis://127.0.0.1:6379/11
+        run: |
+          SECRET_KEY=$(openssl rand -hex 40)
+          export SECRET_KEY
+          export PYTHONPATH="$PWD/src"
+          export MYPYPATH="$BASEROW_SOURCE/backend/src:$BASEROW_SOURCE/premium/backend/src:$BASEROW_SOURCE/enterprise/backend/src"
+          ruff check src tests --exclude migrations
+          ruff format --check src tests --exclude migrations
+          mypy src tests
+          pytest -q
+
+      - name: Install frontend dependencies
+        run: |
+          npm install --prefix "$RUNNER_TEMP/tools" --ignore-scripts yarn@1.22.22
+          cd "$BASEROW_SOURCE/web-frontend"
+          "$RUNNER_TEMP/tools/node_modules/.bin/yarn" install --frozen-lockfile --ignore-scripts --non-interactive
+
+      - name: Check and build frontend
+        working-directory: plugins/baserow_oidc/web-frontend
+        env:
+          NUXT_TELEMETRY_DISABLED: "1"
+          NODE_OPTIONS: --max-old-space-size=4096
+        run: |
+          npm run lint
+          npm run test
+          NODE_ENV=production npm run build
+
+  release:
+    name: Version and publish
+    needs: check
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install GitVersion
+        uses: GitTools/actions/gitversion/setup@7417b1089e2c7de93510f1901d656ddf60bb024f # v4.7.0
+        with:
+          versionSpec: 6.8.2
+
+      - name: Determine version
+        id: gitversion
+        uses: GitTools/actions/gitversion/execute@7417b1089e2c7de93510f1901d656ddf60bb024f # v4.7.0
+
+      - name: Prepare versioned archive
+        id: release
+        env:
+          RELEASE_VERSION: ${{ steps.gitversion.outputs.MajorMinorPatch }}
+        run: |
+          set -euo pipefail
+          tag="v$RELEASE_VERSION"
+          head=$(git rev-parse HEAD)
+          git log -1 --format=%B "$GITHUB_SHA" > "$RUNNER_TEMP/release-notes.md"
+          if [[ "$head" == "$GITHUB_SHA" ]]; then
+            if git show-ref --verify --quiet "refs/tags/$tag"; then
+              echo "Tag $tag already exists."
+              exit 0
+            fi
+            python3 scripts/prepare_release.py "$RELEASE_VERSION" "$RUNNER_TEMP/release-notes.md"
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add CHANGELOG.md plugins/baserow_oidc/{baserow_plugin_info.json,backend/pyproject.toml,web-frontend/package.json}
+            git commit -m "chore(release): $RELEASE_VERSION"
+            git tag "$tag"
+          elif [[ "$(git log -1 --format=%P)" != "$GITHUB_SHA" ||
+                  "$(git log -1 --format=%s)" != "chore(release): $RELEASE_VERSION" ||
+                  "$(git rev-parse --verify --quiet "refs/tags/$tag")" != "$head" ]]; then
+            echo "A newer change is on main. Skipping this release."
+            exit 0
+          fi
+          bash scripts/package.sh
+          tar -tzf "dist/baserow-oidc-$RELEASE_VERSION.tar.gz"
+          if [[ "$head" == "$GITHUB_SHA" ]]; then
+            git push --atomic origin HEAD:main "$tag"
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub release
+        if: steps.release.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ steps.gitversion.outputs.MajorMinorPatch }}
+        run: |
+          set -euo pipefail
+          tag="v$RELEASE_VERSION"
+          asset="dist/baserow-oidc-$RELEASE_VERSION.tar.gz"
+          if ! release=$(gh release view "$tag" --json isDraft,author,assets); then
+            gh release create "$tag" --verify-tag --title "Baserow OIDC $RELEASE_VERSION" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" "$asset"
+          elif jq -e '.isDraft' <<< "$release" > /dev/null; then
+            jq -e '.author.login == "github-actions[bot]"' <<< "$release" > /dev/null
+            gh release upload "$tag" "$asset" --clobber
+            gh release edit "$tag" --draft=false
+          else
+            jq -e --arg name "${asset##*/}" 'any(.assets[]; .name == $name)' <<< "$release"
+          fi
